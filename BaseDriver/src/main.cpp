@@ -14,6 +14,22 @@
 // Outputs stay off this long before the motor may run the other way.
 #define reverseDwellMs 300
 
+// Motor speed ramps (PWM on the H-bridge input for the running direction;
+// the other input stays low).
+// Time to ramp from stopped to full speed, and from full speed to stopped.
+#define ACCEL_MS 1000
+#define DECEL_MS 500
+// Duty (0..255) the motor starts at and is cut off below. Below roughly this
+// the motor hums without turning; raise it if it stalls at the start.
+#define MIN_DUTY 60
+#define MAX_DUTY 255
+// PWM frequency. 20 kHz is above hearing. Lower it (e.g. 1000) if the
+// H-bridge is a slow type such as an L298 and runs hot or weak.
+#define PWM_FREQ_HZ 20000
+#define PWM_BITS 8
+#define PWM_CH_LEFT 0
+#define PWM_CH_RIGHT 1
+
 #define az_left_pin 7
 #define az_right_pin 6
 
@@ -40,10 +56,11 @@ unsigned long txPacketStart = 0;
 Adafruit_NeoPixel statusLED(1, PIN_NEOPIXEL);
 esp_now_peer_info_t peerInfo;
 
-void setAzOutputs(uint8_t dir)
+// Drive the H-bridge: PWM duty on the input for dir, the other input low.
+void setAzOutputs(uint8_t dir, uint8_t duty)
 {
-  digitalWrite(az_left_pin, dir == AZ_DIR_LEFT ? HIGH : LOW);
-  digitalWrite(az_right_pin, dir == AZ_DIR_RIGHT ? HIGH : LOW);
+  ledcWrite(PWM_CH_LEFT, dir == AZ_DIR_LEFT ? duty : 0);
+  ledcWrite(PWM_CH_RIGHT, dir == AZ_DIR_RIGHT ? duty : 0);
 }
 
 void OnDataRecv(const uint8_t *mac, const uint8_t *incomingData, int len)
@@ -90,10 +107,21 @@ void checkAZEL()
   localData.currentEl = tempEl;
 }
 
+// Run the motor toward what the Display asks for, with speed ramps:
+//   - same direction: ramp up to full speed over ACCEL_MS;
+//   - stop, or the other direction: ramp down over DECEL_MS, then cut off;
+//     the other direction then waits reverseDwellMs before ramping up;
+//   - link lost: cut off at once, no ramp.
 void azStuff()
 {
   static uint8_t lastRunDir = AZ_DIR_NONE;
   static unsigned long stoppedAt = 0;
+  static float duty = 0;
+  static unsigned long lastMs = millis();
+
+  unsigned long now = millis();
+  float dt = (float)(now - lastMs);
+  lastMs = now;
 
   uint8_t wantDir = AZ_DIR_NONE;
   if(blnConnected)
@@ -102,25 +130,46 @@ void azStuff()
     else if(remoteData.right && !remoteData.left) wantDir = AZ_DIR_RIGHT;
   }
 
-  // Running and asked for anything else: stop now and start the dwell.
-  if(azActiveDir != AZ_DIR_NONE && wantDir != azActiveDir)
+  if(azActiveDir != AZ_DIR_NONE)
   {
-    lastRunDir = azActiveDir;
-    stoppedAt = millis();
-    azActiveDir = AZ_DIR_NONE;
+    if(!blnConnected)
+    {
+      duty = 0;                                         // emergency stop
+    }
+    else if(wantDir == azActiveDir)
+    {
+      duty += dt * (MAX_DUTY - MIN_DUTY) / ACCEL_MS;    // speed up
+      if(duty > MAX_DUTY) duty = MAX_DUTY;
+    }
+    else
+    {
+      duty -= dt * (MAX_DUTY - MIN_DUTY) / DECEL_MS;    // slow down
+    }
+
+    if(duty < MIN_DUTY)
+    {
+      duty = 0;
+      lastRunDir = azActiveDir;
+      stoppedAt = now;
+      azActiveDir = AZ_DIR_NONE;
+    }
   }
   // Stopped: the same direction may restart at once. The other direction
   // waits until the motor has had reverseDwellMs to spin down.
-  else if(azActiveDir == AZ_DIR_NONE && wantDir != AZ_DIR_NONE)
+  else if(wantDir != AZ_DIR_NONE)
   {
-    if(wantDir == lastRunDir || lastRunDir == AZ_DIR_NONE || millis() - stoppedAt >= reverseDwellMs)
+    if(wantDir == lastRunDir || lastRunDir == AZ_DIR_NONE || now - stoppedAt >= reverseDwellMs)
+    {
       azActiveDir = wantDir;
+      duty = MIN_DUTY;
+    }
   }
 
-  setAzOutputs(azActiveDir);
+  uint8_t out = (azActiveDir == AZ_DIR_NONE) ? 0 : (uint8_t)duty;
+  setAzOutputs(azActiveDir, out);
   localData.left = (azActiveDir == AZ_DIR_LEFT);
   localData.right = (azActiveDir == AZ_DIR_RIGHT);
-  localData.azSpeed = (azActiveDir == AZ_DIR_NONE) ? 0 : 255;
+  localData.azSpeed = out;
 }
 
 void setup()
@@ -135,9 +184,16 @@ void setup()
   esp_now_add_peer(&peerInfo);
   esp_now_register_recv_cb(OnDataRecv);
 
+  // Both H-bridge inputs low first, then hand the pins to the PWM unit.
   pinMode(az_left_pin, OUTPUT);
   pinMode(az_right_pin, OUTPUT);
-  setAzOutputs(AZ_DIR_NONE);
+  digitalWrite(az_left_pin, LOW);
+  digitalWrite(az_right_pin, LOW);
+  ledcSetup(PWM_CH_LEFT, PWM_FREQ_HZ, PWM_BITS);
+  ledcSetup(PWM_CH_RIGHT, PWM_FREQ_HZ, PWM_BITS);
+  ledcAttachPin(az_left_pin, PWM_CH_LEFT);
+  ledcAttachPin(az_right_pin, PWM_CH_RIGHT);
+  setAzOutputs(AZ_DIR_NONE, 0);
 
   statusLED.begin();
   statusLED.setBrightness(25);

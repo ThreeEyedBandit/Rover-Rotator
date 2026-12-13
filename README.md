@@ -55,6 +55,12 @@ has no COM port. Before uploading:
 - BaseDriver stops the motor 300 ms after the last packet from the Display
   (the Display sends nothing during each ~90 ms screen refresh).
 - After the motor stops, it waits 300 ms before it may run the other way.
+- The motor is driven by PWM on the H-bridge input for its direction (the
+  other input low) and ramps: it starts at `MIN_DUTY`, reaches full speed over
+  `ACCEL_MS` (1 s), and on stop or reversal slows over `DECEL_MS` (0.5 s)
+  before cutting off. If the link drops it cuts off at once. The Display's
+  direction arrow brightens with the speed. Settings are at the top of
+  `BaseDriver/src/main.cpp`, including `PWM_FREQ_HZ` (20 kHz).
 
 ## GS-232B control (Bluetooth, BLE and USB)
 
