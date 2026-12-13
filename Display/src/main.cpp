@@ -46,14 +46,11 @@
 // Give up if the heading has not moved toward the target for this long
 // (motor stalled, at a stop, or the sensor is not updating).
 #define GOTO_STALL_MS 8000
-// Which way a go-to turns. GS-232B leaves this to the controller.
-// 1: the shorter way round (350 -> 10 turns 20 degrees clockwise). The heading
-//    is magnetic and the vehicle moves, so north says nothing about where the
-//    rotator's end stops are; its limit switches protect the cable, and a go-to
-//    that runs into one stops on the stall timeout above.
-// 0: never turn through north (0/359), like a Yaesu rotator with its stop at
-//    north: 350 -> 10 goes the long way, counterclockwise.
-#define GOTO_SHORTEST_PATH 1
+// Rotator travel from the counterclockwise stop to the clockwise stop.
+// Once the CCW stop is known (GS-232B "O" sent with the rotator fully CCW, or
+// "F" at fully CW), a go-to takes the shorter way that stays inside this
+// travel. Until then it simply takes the shorter way round.
+#define AZ_TRAVEL_DEG 450
 
 // WT32-SC01 touch controller. It is read over I2C only; its reset and
 // interrupt lines are not used, so no GPIO is given for them (255 = none).
@@ -104,10 +101,20 @@ bool touchRight = false;
 // GS-232B motion requests. Touch always wins and cancels them.
 int8_t gsManualDir = 0;          // -1 CCW (L), +1 CW (R), 0 none
 bool gotoActive = false;
-int gotoTarget = 0;
+int gotoTarget = 0;              // bearing, for the display
+long gotoTargetPos = 0;          // in azTurned degrees
 int8_t gotoDir = 0;
-int gotoLastRemaining = 0;
+long gotoLastRemaining = 0;
 unsigned long gotoProgressMs = 0;
+
+// Rotation tracking. The sensor gives a bearing 0..359; azTurned follows it
+// across north (359 -> 0 adds 1, not -359), so it counts total rotation.
+bool azTracked = false;
+int azLastBearing = 0;
+long azTurned = 0;
+// azTurned value at the CCW stop, once "O" or "F" has told us.
+bool homeKnown = false;
+long homePos = 0;
 
 BluetoothSerial serialBt;
 bool btClient = false;
@@ -188,7 +195,10 @@ void gpsLogSummary()
   gpsRxPeak = 0;
 }
 
-const Gs232bRotator gsRotator = {gsAzimuth, gsElevation, gsTurnCw, gsTurnCcw, gsStop, gsGoto, gsExtra};
+void gsSetCcwStop();
+void gsSetCwStop();
+const Gs232bRotator gsRotator = {gsAzimuth, gsElevation, gsTurnCw, gsTurnCcw, gsStop, gsGoto,
+                                  gsSetCcwStop, gsSetCwStop, gsExtra};
 Gs232bPort gsBtPort(serialBt, gsRotator);
 #if GS232_ON_BLE
 Gs232bPort gsBlePort(bleUart, gsRotator);
@@ -224,6 +234,31 @@ void OnDataRecv(const uint8_t *mac, const uint8_t *incomingData, int len)
 }
 
 // Copy the newest packet into remoteData in one piece.
+int mod360(long a)
+{
+  long r = a % 360;
+  if(r < 0) r += 360;
+  return (int)r;
+}
+
+// Follow the bearing across north. Between two packets (100 ms) the rotator
+// moves a few degrees, so the shorter of the two ways is the real one.
+void trackAzimuth(int bearing)
+{
+  if(!azTracked)
+  {
+    azTracked = true;
+    azTurned = bearing;
+  }
+  else
+  {
+    int step = mod360(bearing - azLastBearing);
+    if(step > 180) step -= 360;
+    azTurned += step;
+  }
+  azLastBearing = bearing;
+}
+
 void takeRxPacket()
 {
   bool fresh = false;
@@ -241,6 +276,7 @@ void takeRxPacket()
   {
     localData.currentAz = remoteData.currentAz;
     localData.currentEl = remoteData.currentEl;
+    trackAzimuth(remoteData.currentAz);
   }
 }
 
@@ -258,32 +294,53 @@ bool ensureSprite()
 }
 
 // Degrees still to travel toward the target in direction dir (0..359).
-int gotoRemaining(int current, int target, int8_t dir)
+// GS-232B "O": the rotator is at its counterclockwise stop now.
+void gsSetCcwStop()
 {
-  int r = (dir > 0) ? (target - current) : (current - target);
-  r %= 360;
-  if(r < 0) r += 360;
-  return r;
+  if(!azTracked) return;
+  homePos = azTurned;
+  homeKnown = true;
+}
+
+// GS-232B "F": the rotator is at its clockwise stop now.
+void gsSetCwStop()
+{
+  if(!azTracked) return;
+  homePos = azTurned - AZ_TRAVEL_DEG;
+  homeKnown = true;
 }
 
 void gsGoto(int azimuth)
 {
   gsManualDir = 0;
+  gotoActive = false;
+  if(!azTracked) return;            // no heading from BaseDriver yet
   gotoTarget = azimuth;
 
-  int current = remoteData.currentAz;
-#if GOTO_SHORTEST_PATH
-  int diff = gotoTarget - current;
-  while(diff > 180) diff -= 360;
-  while(diff < -180) diff += 360;
-  gotoDir = (diff >= 0) ? 1 : -1;
-#else
-  // Never through north: a higher heading is clockwise, a lower one is
-  // counterclockwise.
-  gotoDir = (gotoTarget >= current) ? 1 : -1;
-#endif
+  long cur = azTurned;
+  long target;
+  if(homeKnown)
+  {
+    // Every position in the travel where the antenna points at this bearing:
+    // the first one past the CCW stop, and one turn further if it fits.
+    // Take whichever is closer; the path to it never crosses a stop.
+    long first = homePos + mod360(azimuth - homePos);
+    long second = first + 360;
+    target = first;
+    if(second <= homePos + AZ_TRAVEL_DEG && labs(second - cur) < labs(first - cur))
+      target = second;
+  }
+  else
+  {
+    // Stops unknown: the shorter way round.
+    int diff = mod360(azimuth - mod360(cur));
+    if(diff > 180) diff -= 360;
+    target = cur + diff;
+  }
 
-  gotoLastRemaining = gotoRemaining(current, gotoTarget, gotoDir);
+  gotoTargetPos = target;
+  gotoDir = (target >= cur) ? 1 : -1;
+  gotoLastRemaining = labs(target - cur);
   gotoProgressMs = millis();
   gotoActive = (gotoLastRemaining > GOTO_TOLERANCE_DEG);
 }
@@ -293,10 +350,10 @@ void serviceGoto()
 {
   if(!gotoActive) return;
 
-  int remaining = gotoRemaining(remoteData.currentAz, gotoTarget, gotoDir);
+  // Degrees still to go in the direction of travel; negative once past it.
+  long remaining = (gotoTargetPos - azTurned) * gotoDir;
 
-  // Close enough, or we went past it (remaining jumps up by most of a turn).
-  if(remaining <= GOTO_TOLERANCE_DEG || remaining > gotoLastRemaining + 180)
+  if(remaining <= GOTO_TOLERANCE_DEG)
   {
     gotoActive = false;
     return;
@@ -309,7 +366,7 @@ void serviceGoto()
   }
   else if(millis() - gotoProgressMs >= GOTO_STALL_MS)
   {
-    gotoActive = false;
+    gotoActive = false;   // stalled, or at a limit switch
   }
 }
 
@@ -559,6 +616,14 @@ void updateDisplay()
   {
     tempSprite.setTextDatum(MC_DATUM);
     tempSprite.drawString(String("to ") + String(gotoTarget), 160, 300, GFXFF);
+  }
+
+  // Once the stops are known: how far the rotator is from its CCW stop
+  // (0..450). Lets you see where in the travel it is.
+  if(homeKnown)
+  {
+    tempSprite.setTextDatum(MC_DATUM);
+    tempSprite.drawString(String("rot ") + String(azTurned - homePos), 160, 345, GFXFF);
   }
 
   // Bluetooth: blue dot at the top centre while a GS-232B client is connected.

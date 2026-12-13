@@ -1,6 +1,6 @@
 #include "gs232b.h"
 
-int Gs232bPort::maxAzimuth = 360;
+int Gs232bPort::maxAzimuth = 450;
 
 static bool isDigit3(const char *s)
 {
@@ -158,9 +158,11 @@ void Gs232bPort::handle(const char *raw)
   if(strcmp(cmd, "P36") == 0) { maxAzimuth = 360; replyOk(); return; }
   if(strcmp(cmd, "P45") == 0) { maxAzimuth = 450; replyOk(); return; }
 
-  // Calibration and north/south display centre: nothing to adjust here.
-  if(strcmp(cmd, "O") == 0 || strcmp(cmd, "F") == 0 ||
-     strcmp(cmd, "O2") == 0 || strcmp(cmd, "F2") == 0 || strcmp(cmd, "Z") == 0)
+  // Calibration. O and F mark the azimuth stops; the rest have nothing to
+  // adjust here.
+  if(strcmp(cmd, "O") == 0) { _rot.atCcwStop(); replyOk(); return; }
+  if(strcmp(cmd, "F") == 0) { _rot.atCwStop(); replyOk(); return; }
+  if(strcmp(cmd, "O2") == 0 || strcmp(cmd, "F2") == 0 || strcmp(cmd, "Z") == 0)
   {
     replyOk();
     return;
@@ -174,6 +176,7 @@ void Gs232bPort::handle(const char *raw)
     _io.print("Maaa        turn to azimuth\r\n");
     _io.print("Waaa eee    turn to azimuth (no elevation drive)\r\n");
     _io.print("P36 P45     360 / 450 degree mode\r\n");
+    _io.print("O / F       rotator is at its CCW / CW stop now\r\n");
     return;
   }
 

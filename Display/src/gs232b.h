@@ -25,7 +25,10 @@
 //            elevation drive
 //   X1..X4   speed: accepted, the motor has one speed
 //   P36 P45  360 or 450 degree mode
-//   O F O2 F2 Z  calibration and display options: accepted, no effect
+//   O        offset calibration: the rotator is at its CCW stop now
+//   F        full-scale calibration: the rotator is at its CW stop now
+//            (either one lets a go-to keep inside the travel)
+//   O2 F2 Z  elevation calibration and display options: accepted, no effect
 //   H H2 H3  help text
 //   GPSLOG / GPSLOG0  (not GS-232B) GPS diagnostic log on / off, see main.cpp
 // Angles are 3 digits, compass degrees (0 = north).
@@ -41,6 +44,8 @@ struct Gs232bRotator
   void (*turnCcw)();
   void (*stopAz)();
   void (*gotoAz)(int azimuth);  // 0..359
+  void (*atCcwStop)();          // "O": the rotator is fully counterclockwise
+  void (*atCwStop)();           // "F": the rotator is fully clockwise
   // Optional: commands outside GS-232B (diagnostics). Return true if the
   // command was handled; otherwise it gets the usual "?>".
   bool (*extra)(const char *cmd, Stream &io);   // may be nullptr

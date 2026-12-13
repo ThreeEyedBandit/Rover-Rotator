@@ -89,8 +89,10 @@ devices can drive it as if it were a Yaesu controller.
 | `A` / `S` | stop azimuth / stop all | |
 | `Maaa` | turn to azimuth `aaa` | |
 | `Waaa eee` | turn to azimuth (elevation is not driven) | |
-| `P36` / `P45` | 360 / 450 degree mode | |
-| `U` `D` `E` `X1`–`X4` `O` `F` `O2` `F2` `Z` | accepted, no effect on this rotator | |
+| `P36` / `P45` | 360 / 450 degree mode (450 by default) | |
+| `O` | the rotator is at its counterclockwise stop now (sets home) | |
+| `F` | the rotator is at its clockwise stop now (sets home 450° back) | |
+| `U` `D` `E` `X1`–`X4` `O2` `F2` `Z` | accepted, no effect on this rotator | |
 | `H` | help text | several lines |
 
 Commands end with CR (LF also works, for terminals). Data replies end with
@@ -110,11 +112,18 @@ Behaviour to know:
 - **Touch always wins.** Touching the screen cancels any GS-232B motion.
 - **Stops on its own** when the Bluetooth client disconnects, when the link to
   BaseDriver drops, or when a go-to makes no progress for 8 seconds.
-- **Go-to takes the shorter way round** (350 → 10 turns 20° clockwise). The
-  heading is magnetic on a moving vehicle, so north is not where the end stops
-  are; the rotator's limit switches protect it, and a go-to that runs into one
-  stops after 8 seconds without progress. Set `GOTO_SHORTEST_PATH` to 0 in
-  `Display/src/main.cpp` to never turn through north instead.
+- **Go-to direction and the 450° travel.** The heading is magnetic and the
+  vehicle can be parked facing any way, so the stops are not at a fixed
+  bearing. Turn the rotator fully counterclockwise and send `O` (or fully
+  clockwise and send `F`). From then on the Display counts the rotation from
+  that stop, and a go-to takes the shorter way that stays inside the 450°
+  travel (`AZ_TRAVEL_DEG`): where a bearing exists twice (the 90° overlap) it
+  goes to the nearer one, otherwise it goes the long way round rather than
+  through a stop. The screen shows `rot nnn`, degrees from the CCW stop.
+- Until `O` or `F` is sent, a go-to takes the shorter way round. The stop
+  position is not kept across a restart or a move of the vehicle: send `O`
+  again after either. A go-to that runs into a limit switch stops after
+  8 seconds without progress.
 - A go-to stops within 2° of the target (`GOTO_TOLERANCE_DEG`).
 
 ## Replacing a board
