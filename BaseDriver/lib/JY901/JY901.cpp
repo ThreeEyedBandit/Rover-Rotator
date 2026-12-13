@@ -29,6 +29,16 @@ void CJY901 ::CopeSerialData(unsigned char ucData)
 	if (ucRxCnt<11) {return;}
 	else
 	{
+		// Byte 10 is the low byte of the sum of bytes 0..9. A frame that
+		// fails the check is dropped rather than decoded into a bad angle.
+		// (Rover-Rotator change; the original library skipped this check.)
+		unsigned char ucSum = 0;
+		for (int i = 0; i < 10; i++) ucSum += ucRxBuffer[i];
+		if (ucSum != ucRxBuffer[10])
+		{
+			ucRxCnt = 0;
+			return;
+		}
 		switch(ucRxBuffer[1])
 		{
 			case 0x50:	memcpy(&stcTime,&ucRxBuffer[2],8);break;

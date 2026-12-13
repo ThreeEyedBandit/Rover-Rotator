@@ -3,10 +3,15 @@
 #include <esp_now.h>
 #include <JY901.h>
 #include <Adafruit_NeoPixel.h>
+#include "data_package.h"
+#include "peers.h"
 
 #define txPacketInterval 100
-#define rxTimeoutInterval 300
-#define touchHoldMs 100
+// The Display sends every 10 ms, so 100 ms is ten missed packets in a row.
+// The motor stops this long after the link drops.
+#define rxTimeoutInterval 100
+// Outputs stay off this long before the motor may run the other way.
+#define reverseDwellMs 300
 
 #define az_left_pin 7
 #define az_right_pin 6
@@ -15,32 +20,15 @@
 #define AZ_DIR_LEFT  1
 #define AZ_DIR_RIGHT 2
 
-uint8_t remoteAddress[] = {0xE8, 0x31, 0xCD, 0x18, 0xDF, 0x98}; // Display
-
-typedef struct dataPackage
-{
-  float latitude;
-  float longitude;
-
-  int dateYear;
-  int currentAltitude;
-  int currentAz;
-  int currentEl;
-
-  byte dateMonth;
-  byte dateDay;
-  byte timeHour;
-  byte timeMinute;
-  byte timeSecond;
-  byte azSpeed;
-
-  bool left;
-  bool right;
-}
-dataPackage;
-
 dataPackage localData;
 dataPackage remoteData;
+
+// Written by the Wi-Fi task, read by loop(). The mux keeps loop() from
+// reading a packet that is only half copied.
+static dataPackage rxPacket;
+static volatile unsigned long rxPacketMs = 0;
+static volatile bool rxPacketNew = false;
+static portMUX_TYPE rxMux = portMUX_INITIALIZER_UNLOCKED;
 
 bool blnConnected = false;
 uint8_t azActiveDir = AZ_DIR_NONE;
@@ -59,18 +47,40 @@ void setAzOutputs(uint8_t dir)
 
 void OnDataRecv(const uint8_t *mac, const uint8_t *incomingData, int len)
 {
-  memcpy(&remoteData, incomingData, sizeof(remoteData));
-  rxTimeoutStart = millis();
+  // Other ESP-NOW devices nearby broadcast too. Only take a full packet from
+  // the Display: stray bytes landing in left/right would run the motor.
+  if(len != (int)sizeof(dataPackage)) return;
+  if(memcmp(mac, DISPLAY_MAC, sizeof(DISPLAY_MAC)) != 0) return;
+
+  portENTER_CRITICAL(&rxMux);
+  memcpy(&rxPacket, incomingData, sizeof(rxPacket));
+  rxPacketMs = millis();
+  rxPacketNew = true;
+  portEXIT_CRITICAL(&rxMux);
+}
+
+// Copy the newest packet into remoteData in one piece.
+void takeRxPacket()
+{
+  portENTER_CRITICAL(&rxMux);
+  if(rxPacketNew)
+  {
+    remoteData = rxPacket;
+    rxTimeoutStart = rxPacketMs;
+    rxPacketNew = false;
+  }
+  portEXIT_CRITICAL(&rxMux);
 }
 
 void checkAZEL()
 {
   int tempAz = ((float)JY901.stcAngle.Angle[2] / 32768 * 180);
   int tempEl = ((float)JY901.stcAngle.Angle[0] / 32768 * 180);
-  tempAz = map(tempAz, 0, 359, 359, 0);
 
+  // The sensor's yaw runs the opposite way to compass bearing. Mirror it so
+  // 0 stays 0 and 90 becomes 270.
+  tempAz = (360 - tempAz) % 360;
   if(tempAz < 0) tempAz += 360;
-  else if(tempAz >= 360) tempAz -= 360;
 
   if(tempEl > 90) tempEl = 90;
   else if(tempEl < 0) tempEl = 0;
@@ -81,44 +91,30 @@ void checkAZEL()
 
 void azStuff()
 {
-  static unsigned long lastLeftMs = 0;
-  static unsigned long lastRightMs = 0;
-  static bool leftHeld = false;
-  static bool rightHeld = false;
-
-  if(blnConnected)
-  {
-    if(remoteData.left && !remoteData.right)
-    {
-      lastLeftMs = millis();
-      leftHeld = true;
-      rightHeld = false;
-    }
-    else if(remoteData.right && !remoteData.left)
-    {
-      lastRightMs = millis();
-      rightHeld = true;
-      leftHeld = false;
-    }
-  }
-  else
-  {
-    leftHeld = false;
-    rightHeld = false;
-  }
-
-  if(leftHeld && (millis() - lastLeftMs >= touchHoldMs)) leftHeld = false;
-  if(rightHeld && (millis() - lastRightMs >= touchHoldMs)) rightHeld = false;
+  static uint8_t lastRunDir = AZ_DIR_NONE;
+  static unsigned long stoppedAt = 0;
 
   uint8_t wantDir = AZ_DIR_NONE;
-  if(leftHeld && !rightHeld) wantDir = AZ_DIR_LEFT;
-  else if(rightHeld && !leftHeld) wantDir = AZ_DIR_RIGHT;
+  if(blnConnected)
+  {
+    if(remoteData.left && !remoteData.right) wantDir = AZ_DIR_LEFT;
+    else if(remoteData.right && !remoteData.left) wantDir = AZ_DIR_RIGHT;
+  }
 
-  // Stop fully before allowing a direction change
-  if(azActiveDir != AZ_DIR_NONE && wantDir != AZ_DIR_NONE && wantDir != azActiveDir)
+  // Running and asked for anything else: stop now and start the dwell.
+  if(azActiveDir != AZ_DIR_NONE && wantDir != azActiveDir)
+  {
+    lastRunDir = azActiveDir;
+    stoppedAt = millis();
     azActiveDir = AZ_DIR_NONE;
-  else
-    azActiveDir = wantDir;
+  }
+  // Stopped: the same direction may restart at once. The other direction
+  // waits until the motor has had reverseDwellMs to spin down.
+  else if(azActiveDir == AZ_DIR_NONE && wantDir != AZ_DIR_NONE)
+  {
+    if(wantDir == lastRunDir || lastRunDir == AZ_DIR_NONE || millis() - stoppedAt >= reverseDwellMs)
+      azActiveDir = wantDir;
+  }
 
   setAzOutputs(azActiveDir);
   localData.left = (azActiveDir == AZ_DIR_LEFT);
@@ -132,7 +128,7 @@ void setup()
 
   WiFi.mode(WIFI_MODE_STA);
   esp_now_init();
-  memcpy(peerInfo.peer_addr, remoteAddress, 6);
+  memcpy(peerInfo.peer_addr, DISPLAY_MAC, 6);
   peerInfo.channel = 0;
   peerInfo.encrypt = false;
   esp_now_add_peer(&peerInfo);
@@ -150,11 +146,10 @@ void setup()
 
 void loop()
 {
-  azStuff();
-  checkAZEL();
-
   while(Serial1.available() > 0)
     JY901.CopeSerialData(Serial1.read());
+
+  takeRxPacket();
 
   bool connected = (millis() - rxTimeoutStart < rxTimeoutInterval);
   if(connected != blnConnected)
@@ -164,9 +159,12 @@ void loop()
     statusLED.show();
   }
 
+  azStuff();
+  checkAZEL();
+
   if(millis() - txPacketStart >= txPacketInterval)
   {
-    esp_now_send(remoteAddress, (uint8_t *)&localData, sizeof(localData));
+    esp_now_send(DISPLAY_MAC, (const uint8_t *)&localData, sizeof(localData));
     txPacketStart = millis();
   }
 }
