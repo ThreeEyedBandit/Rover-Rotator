@@ -60,9 +60,17 @@ bool BleUartStream::begin(const char *name)
 
   service->start();
 
+  // An advertisement holds 31 bytes: flags plus the 128-bit service UUID
+  // nearly fill it, so the name goes in the scan response. Without this
+  // scanners show the device unnamed.
   BLEAdvertising *adv = BLEDevice::getAdvertising();
-  adv->addServiceUUID(NUS_SERVICE_UUID);
-  adv->setScanResponse(true);
+  BLEAdvertisementData advData;
+  advData.setFlags(ESP_BLE_ADV_FLAG_GEN_DISC | ESP_BLE_ADV_FLAG_BREDR_NOT_SPT);
+  advData.setCompleteServices(BLEUUID(NUS_SERVICE_UUID));
+  adv->setAdvertisementData(advData);
+  BLEAdvertisementData scanData;
+  scanData.setName(name);
+  adv->setScanResponseData(scanData);
   BLEDevice::startAdvertising();
 
   _server = server;
