@@ -46,10 +46,14 @@
 // Give up if the heading has not moved toward the target for this long
 // (motor stalled, at a stop, or the sensor is not updating).
 #define GOTO_STALL_MS 8000
-// 0: like the Yaesu controller, never turn through north (0/359): 350 -> 10
-//    goes the long way, counterclockwise. Safe for a cable-wrapped rotator.
-// 1: take the shorter way round. Only for a rotator that can turn freely.
-#define GOTO_SHORTEST_PATH 0
+// Which way a go-to turns. GS-232B leaves this to the controller.
+// 1: the shorter way round (350 -> 10 turns 20 degrees clockwise). The heading
+//    is magnetic and the vehicle moves, so north says nothing about where the
+//    rotator's end stops are; its limit switches protect the cable, and a go-to
+//    that runs into one stops on the stall timeout above.
+// 0: never turn through north (0/359), like a Yaesu rotator with its stop at
+//    north: 350 -> 10 goes the long way, counterclockwise.
+#define GOTO_SHORTEST_PATH 1
 
 // WT32-SC01 touch controller. It is read over I2C only; its reset and
 // interrupt lines are not used, so no GPIO is given for them (255 = none).

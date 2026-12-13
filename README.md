@@ -104,9 +104,11 @@ Behaviour to know:
 - **Touch always wins.** Touching the screen cancels any GS-232B motion.
 - **Stops on its own** when the Bluetooth client disconnects, when the link to
   BaseDriver drops, or when a go-to makes no progress for 8 seconds.
-- **Go-to never turns through north** (like the Yaesu controller): 350 → 10
-  goes the long way round, counterclockwise. Set `GOTO_SHORTEST_PATH` to 1 in
-  `Display/src/main.cpp` only if the rotator can turn freely.
+- **Go-to takes the shorter way round** (350 → 10 turns 20° clockwise). The
+  heading is magnetic on a moving vehicle, so north is not where the end stops
+  are; the rotator's limit switches protect it, and a go-to that runs into one
+  stops after 8 seconds without progress. Set `GOTO_SHORTEST_PATH` to 0 in
+  `Display/src/main.cpp` to never turn through north instead.
 - A go-to stops within 2° of the target (`GOTO_TOLERANCE_DEG`).
 
 ## Replacing a board

@@ -28,7 +28,7 @@
 //   O F O2 F2 Z  calibration and display options: accepted, no effect
 //   H H2 H3  help text
 //   GPSLOG / GPSLOG0  (not GS-232B) GPS diagnostic log on / off, see main.cpp
-// Angles are 3 digits. 0 is north and the counterclockwise end of travel.
+// Angles are 3 digits, compass degrees (0 = north).
 
 #include <Arduino.h>
 
