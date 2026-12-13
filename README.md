@@ -55,6 +55,45 @@ has no COM port. Before uploading:
 - BaseDriver stops the motor 100 ms after the last packet from the Display.
 - After the motor stops, it waits 300 ms before it may run the other way.
 
+## GS-232B control (Bluetooth and USB)
+
+The Display answers **Yaesu GS-232B** commands, so rotator software and
+devices can drive it as if it were a Yaesu controller.
+
+- **Bluetooth Classic (SPP):** pair with **Rover-Rotator**. Newer devices pair
+  without a code; older ones that ask for a PIN use `1234`. On a PC, pairing
+  creates a COM port: point the rotator software at it, as a "Yaesu GS-232B"
+  rotator. The rover radio head's ESP32 module connects the same way.
+- **USB serial:** the same commands on the Display's USB port at 9600 baud.
+  Turn off DTR and RTS in the software, or opening the port resets the board.
+- A blue dot at the top of the screen shows a connected Bluetooth client.
+  While a go-to is running, the target heading is shown mid-screen.
+
+| Command | Does | Reply |
+|---|---|---|
+| `C` | read azimuth | `AZ=aaa` |
+| `C2` | read azimuth and elevation | `AZ=aaa  EL=eee` |
+| `B` | read elevation | `EL=eee` |
+| `R` / `L` | turn clockwise / counterclockwise until stopped | |
+| `A` / `S` | stop azimuth / stop all | |
+| `Maaa` | turn to azimuth `aaa` | |
+| `Waaa eee` | turn to azimuth (elevation is not driven) | |
+| `P36` / `P45` | 360 / 450 degree mode | |
+| `U` `D` `E` `X1`–`X4` `O` `F` `O2` `F2` `Z` | accepted, no effect on this rotator | |
+| `H` | help text | several lines |
+
+Commands end with CR. Data replies end with CR LF; other commands get a CR;
+unknown commands get `?>`.
+
+Behaviour to know:
+- **Touch always wins.** Touching the screen cancels any GS-232B motion.
+- **Stops on its own** when the Bluetooth client disconnects, when the link to
+  BaseDriver drops, or when a go-to makes no progress for 8 seconds.
+- **Go-to never turns through north** (like the Yaesu controller): 350 → 10
+  goes the long way round, counterclockwise. Set `GOTO_SHORTEST_PATH` to 1 in
+  `Display/src/main.cpp` only if the rotator can turn freely.
+- A go-to stops within 2° of the target (`GOTO_TOLERANCE_DEG`).
+
 ## Replacing a board
 
 Put the new board's MAC address in `common/peers.h`, then re-flash both boards.

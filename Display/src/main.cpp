@@ -7,14 +7,41 @@
 #include "esp_arduino_version.h"
 #include "FT6336U.h"
 #include "Free_Fonts.h"
+#include <BluetoothSerial.h>
 #include "data_package.h"
 #include "peers.h"
+#include "gs232b.h"
 
 #define txPacketInterval 10
 #define rxTimeoutInterval 200
 #define displayUpdateInterval 50
 #define buttonPressInterval 20
 #define touchReleaseHoldMs 80
+
+// --- GS-232B control -------------------------------------------------------
+// Bluetooth Classic SPP device name. Pair with it from a PC (it becomes a COM
+// port for rotator software) or from the rover radio head's ESP32 module.
+#define GS232_BT_NAME "Rover-Rotator"
+// PIN for devices that use legacy PIN pairing (HC-05 style). Newer devices
+// pair without one.
+#define GS232_BT_PIN "1234"
+// GS-232B is also answered on the USB serial port at the controller's
+// default 9600 baud. Opening the port with DTR/RTS raised resets the board
+// (its auto-program circuit), so turn those off in the rotator software.
+#define GS232_ON_USB 1
+#define GS232_USB_BAUD 9600
+
+// Go-to-heading (M / W commands).
+// Stop when within this many degrees of the target. The motor coasts a
+// little after the outputs switch off.
+#define GOTO_TOLERANCE_DEG 2
+// Give up if the heading has not moved toward the target for this long
+// (motor stalled, at a stop, or the sensor is not updating).
+#define GOTO_STALL_MS 8000
+// 0: like the Yaesu controller, never turn through north (0/359): 350 -> 10
+//    goes the long way, counterclockwise. Safe for a cable-wrapped rotator.
+// 1: take the shorter way round. Only for a rotator that can turn freely.
+#define GOTO_SHORTEST_PATH 0
 
 // WT32-SC01 touch controller. It is read over I2C only; its reset and
 // interrupt lines are not used, so no GPIO is given for them (255 = none).
@@ -28,6 +55,7 @@
 #define COL_GREEN 2
 #define COL_RED   3
 #define COL_SPEED 4
+#define COL_BLUE  5
 
 TFT_eSPI display = TFT_eSPI();
 TFT_eSprite tempSprite = TFT_eSprite(&display);
@@ -56,6 +84,34 @@ unsigned long displayUpdateStart = 0;
 unsigned long touchReleaseStart = 0;
 
 String currentGrid = "******";
+
+// Touch: which half of the screen is held (after the release debounce).
+bool touchLeft = false;
+bool touchRight = false;
+
+// GS-232B motion requests. Touch always wins and cancels them.
+int8_t gsManualDir = 0;          // -1 CCW (L), +1 CW (R), 0 none
+bool gotoActive = false;
+int gotoTarget = 0;
+int8_t gotoDir = 0;
+int gotoLastRemaining = 0;
+unsigned long gotoProgressMs = 0;
+
+BluetoothSerial serialBt;
+bool btClient = false;
+
+int gsAzimuth() { return remoteData.currentAz; }
+int gsElevation() { return remoteData.currentEl; }
+void gsStop() { gsManualDir = 0; gotoActive = false; }
+void gsTurnCw() { gotoActive = false; gsManualDir = 1; }
+void gsTurnCcw() { gotoActive = false; gsManualDir = -1; }
+void gsGoto(int azimuth);
+
+const Gs232bRotator gsRotator = {gsAzimuth, gsElevation, gsTurnCw, gsTurnCcw, gsStop, gsGoto};
+Gs232bPort gsBtPort(serialBt, gsRotator);
+#if GS232_ON_USB
+Gs232bPort gsUsbPort(Serial, gsRotator);
+#endif
 
 void updateDisplay();
 void checkGPSInfo();
@@ -110,15 +166,92 @@ bool ensureSprite()
 {
   if(tempSprite.created()) return true;
 
-  uint16_t cmap[16] = {TFT_BLACK, TFT_WHITE, TFT_GREEN, TFT_RED, TFT_BLACK};
+  uint16_t cmap[16] = {TFT_BLACK, TFT_WHITE, TFT_GREEN, TFT_RED, TFT_BLACK, TFT_BLUE};
   tempSprite.setColorDepth(4);
   if(!tempSprite.createSprite(320, 480)) return false;
   tempSprite.createPalette(cmap);
   return true;
 }
 
+// Degrees still to travel toward the target in direction dir (0..359).
+int gotoRemaining(int current, int target, int8_t dir)
+{
+  int r = (dir > 0) ? (target - current) : (current - target);
+  r %= 360;
+  if(r < 0) r += 360;
+  return r;
+}
+
+void gsGoto(int azimuth)
+{
+  gsManualDir = 0;
+  gotoTarget = azimuth;
+
+  int current = remoteData.currentAz;
+#if GOTO_SHORTEST_PATH
+  int diff = gotoTarget - current;
+  while(diff > 180) diff -= 360;
+  while(diff < -180) diff += 360;
+  gotoDir = (diff >= 0) ? 1 : -1;
+#else
+  // Never through north: a higher heading is clockwise, a lower one is
+  // counterclockwise.
+  gotoDir = (gotoTarget >= current) ? 1 : -1;
+#endif
+
+  gotoLastRemaining = gotoRemaining(current, gotoTarget, gotoDir);
+  gotoProgressMs = millis();
+  gotoActive = (gotoLastRemaining > GOTO_TOLERANCE_DEG);
+}
+
+// Called every loop while a go-to is running. Decides when to stop.
+void serviceGoto()
+{
+  if(!gotoActive) return;
+
+  int remaining = gotoRemaining(remoteData.currentAz, gotoTarget, gotoDir);
+
+  // Close enough, or we went past it (remaining jumps up by most of a turn).
+  if(remaining <= GOTO_TOLERANCE_DEG || remaining > gotoLastRemaining + 180)
+  {
+    gotoActive = false;
+    return;
+  }
+
+  if(remaining < gotoLastRemaining)
+  {
+    gotoLastRemaining = remaining;
+    gotoProgressMs = millis();
+  }
+  else if(millis() - gotoProgressMs >= GOTO_STALL_MS)
+  {
+    gotoActive = false;
+  }
+}
+
+// Read and answer GS-232B commands on each link.
+void serviceGs232()
+{
+  bool client = serialBt.hasClient();
+  if(client != btClient)
+  {
+    btClient = client;
+    gsBtPort.reset();
+    // The Bluetooth client went away: do not leave the rotator turning on a
+    // command nobody can cancel any more.
+    if(!client) gsStop();
+  }
+  gsBtPort.poll();
+#if GS232_ON_USB
+  gsUsbPort.poll();
+#endif
+}
+
 void setup()
 {
+#if GS232_ON_USB
+  Serial.begin(GS232_USB_BAUD);
+#endif
   WiFi.mode(WIFI_MODE_STA);
   esp_now_init();
   memcpy(peerInfo.peer_addr, BASEDRIVER_MAC, 6);
@@ -134,8 +267,13 @@ void setup()
   display.setRotation(0);
   display.fillScreen(TFT_BLACK);
   ft6336u.begin();
+  // Take the 77 KB screen buffer before Bluetooth starts and fragments the
+  // heap. (With PSRAM the buffer goes there instead.)
   ensureSprite();
   updateDisplay();
+
+  serialBt.setPin(GS232_BT_PIN);
+  serialBt.begin(GS232_BT_NAME);
 }
 
 void loop()
@@ -147,8 +285,8 @@ void loop()
     if(ft6336u.read_touch1_event() == 0x02)
     {
       uint16_t touchX = ft6336u.read_touch1_x();
-      localData.left = (touchX < 160);
-      localData.right = (touchX > 160);
+      touchLeft = (touchX < 160);
+      touchRight = (touchX > 160);
       blnTouched = true;
       blnTouchReleasing = false;
     }
@@ -163,8 +301,8 @@ void loop()
       {
         blnTouched = false;
         blnTouchReleasing = false;
-        localData.left = false;
-        localData.right = false;
+        touchLeft = false;
+        touchRight = false;
       }
     }
   }
@@ -177,6 +315,24 @@ void loop()
 
   takeRxPacket();
   blnConnected = (millis() - rxTimeoutStart < rxTimeoutInterval);
+
+  serviceGs232();
+
+  // Who turns the rotator: touch first, then GS-232B R/L, then a go-to.
+  // Touching the screen cancels any GS-232B motion. Losing the BaseDriver
+  // link cancels it too: the heading is no longer known.
+  if(blnTouched || !blnConnected) gsStop();
+  serviceGoto();
+
+  int8_t dir = 0;
+  if(blnTouched)
+    dir = touchLeft ? -1 : (touchRight ? 1 : 0);
+  else if(gsManualDir != 0)
+    dir = gsManualDir;
+  else if(gotoActive)
+    dir = gotoDir;
+  localData.left = (dir < 0);
+  localData.right = (dir > 0);
 
   if(millis() - txPacketStart >= txPacketInterval)
   {
@@ -244,6 +400,16 @@ void updateDisplay()
 
   tempSprite.setTextDatum(BR_DATUM);
   tempSprite.drawFloat(localData.longitude, 4, 320, 484, GFXFF);
+
+  // Heading a GS-232B go-to is turning toward.
+  if(gotoActive)
+  {
+    tempSprite.setTextDatum(MC_DATUM);
+    tempSprite.drawString(String("to ") + String(gotoTarget), 160, 300, GFXFF);
+  }
+
+  // Bluetooth: blue dot at the top centre while a GS-232B client is connected.
+  if(btClient) tempSprite.fillCircle(160, 14, 8, COL_BLUE);
 
   tempSprite.fillCircle(156, 466, 12, blnConnected ? COL_GREEN : COL_RED);
   tempSprite.fillTriangle(0, 89, 45, 110, 45, 68,
