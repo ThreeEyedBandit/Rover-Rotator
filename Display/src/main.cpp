@@ -8,6 +8,7 @@
 #include "FT6336U.h"
 #include "Free_Fonts.h"
 #include <BluetoothSerial.h>
+#include <esp_bt.h>
 #include "data_package.h"
 #include "peers.h"
 #include "gs232b.h"
@@ -30,6 +31,10 @@
 // (its auto-program circuit), so turn those off in the rotator software.
 #define GS232_ON_USB 1
 #define GS232_USB_BAUD 9600
+// Start the Bluetooth radio in Classic-only mode and hand the RAM reserved
+// for Bluetooth Low Energy (unused here) back to the heap. Set to 0 to let
+// BluetoothSerial start the radio in its default dual mode instead.
+#define GS232_BT_RELEASE_BLE 1
 
 // Go-to-heading (M / W commands).
 // Stop when within this many degrees of the target. The motor coasts a
@@ -247,6 +252,38 @@ void serviceGs232()
 #endif
 }
 
+// Start the Bluetooth controller for Classic (SPP) only and give the BLE
+// memory back first. BluetoothSerial::begin() sees the controller already
+// running and skips starting it in dual mode.
+bool startBtClassicOnly()
+{
+#if GS232_BT_RELEASE_BLE
+  if(esp_bt_controller_get_status() != ESP_BT_CONTROLLER_STATUS_IDLE) return true;
+
+  esp_bt_controller_mem_release(ESP_BT_MODE_BLE);
+
+  esp_bt_controller_config_t cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
+  cfg.mode = ESP_BT_MODE_CLASSIC_BT;
+  if(esp_bt_controller_init(&cfg) != ESP_OK) return false;
+  if(esp_bt_controller_enable(ESP_BT_MODE_CLASSIC_BT) != ESP_OK) return false;
+#endif
+  return true;
+}
+
+// One-time memory report on the USB port at boot, so we can see how much
+// room is left with Bluetooth running. Rotator software discards input it
+// did not ask for, so these lines do not upset it.
+void reportMemory(bool spriteOk, bool btOk)
+{
+  Serial.printf("\r\n[mem] PSRAM: %u bytes (%u free)\r\n",
+                ESP.getPsramSize(), ESP.getFreePsram());
+  Serial.printf("[mem] screen buffer: %s\r\n", spriteOk ? "ok" : "FAILED");
+  Serial.printf("[mem] Bluetooth: %s%s\r\n", btOk ? "ok" : "FAILED",
+                GS232_BT_RELEASE_BLE ? " (Classic only, BLE memory released)" : "");
+  Serial.printf("[mem] heap free %u, largest block %u, lowest %u\r\n",
+                ESP.getFreeHeap(), ESP.getMaxAllocHeap(), ESP.getMinFreeHeap());
+}
+
 void setup()
 {
 #if GS232_ON_USB
@@ -269,11 +306,16 @@ void setup()
   ft6336u.begin();
   // Take the 77 KB screen buffer before Bluetooth starts and fragments the
   // heap. (With PSRAM the buffer goes there instead.)
-  ensureSprite();
+  bool spriteOk = ensureSprite();
   updateDisplay();
 
+  bool controllerOk = startBtClassicOnly();
   serialBt.setPin(GS232_BT_PIN);
-  serialBt.begin(GS232_BT_NAME);
+  bool btOk = controllerOk && serialBt.begin(GS232_BT_NAME);
+
+#if GS232_ON_USB
+  reportMemory(spriteOk, btOk);
+#endif
 }
 
 void loop()
