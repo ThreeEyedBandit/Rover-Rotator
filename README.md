@@ -83,8 +83,18 @@ devices can drive it as if it were a Yaesu controller.
 | `U` `D` `E` `X1`–`X4` `O` `F` `O2` `F2` `Z` | accepted, no effect on this rotator | |
 | `H` | help text | several lines |
 
-Commands end with CR. Data replies end with CR LF; other commands get a CR;
-unknown commands get `?>`.
+Commands end with CR (LF also works, for terminals). Data replies end with
+CR LF; other commands get a CR; unknown commands get `?>`.
+
+Diagnostics (not part of GS-232B, so rotator software never sends them):
+
+| Send | Does |
+|---|---|
+| `GPSLOG` | Sends this port every GGA sentence from the GPS, plus once a second the altitude, satellites, HDOP and parser error counts |
+| `GPSLOG0` | Stops the GPS log |
+| `BTOFF` | Turns Bluetooth off until the next reset (to test radio noise on the GPS) |
+
+The display also prints a memory report on USB at boot.
 
 Behaviour to know:
 - **Touch always wins.** Touching the screen cancels any GS-232B motion.

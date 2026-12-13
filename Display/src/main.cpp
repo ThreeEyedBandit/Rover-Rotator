@@ -112,7 +112,73 @@ void gsTurnCw() { gotoActive = false; gsManualDir = 1; }
 void gsTurnCcw() { gotoActive = false; gsManualDir = -1; }
 void gsGoto(int azimuth);
 
-const Gs232bRotator gsRotator = {gsAzimuth, gsElevation, gsTurnCw, gsTurnCcw, gsStop, gsGoto};
+// GPS diagnostic log. "GPSLOG" on a serial link sends that link each GGA
+// sentence as received plus, once a second, what TinyGPS made of it and the
+// parser's error counts. "GPSLOG0" (or the link closing) turns it off.
+Stream *gpsLogPort = nullptr;
+char gpsLine[100];
+int gpsLineLen = 0;
+unsigned long gpsLogMs = 0;
+int gpsRxPeak = 0;
+
+bool gsExtra(const char *cmd, Stream &io)
+{
+  if(strcmp(cmd, "GPSLOG") == 0)
+  {
+    gpsLogPort = &io;
+    gpsRxPeak = 0;
+    io.print("GPS log on\r\n");
+    return true;
+  }
+  // Diagnostic: turn Bluetooth off until the next reset, to see whether its
+  // radio noise costs the GPS satellites.
+  if(strcmp(cmd, "BTOFF") == 0)
+  {
+    io.print("Bluetooth off until reset\r\n");
+    if(&io != &serialBt)
+    {
+      serialBt.end();
+      btClient = false;
+    }
+    return true;
+  }
+  if(strcmp(cmd, "GPSLOG0") == 0)
+  {
+    gpsLogPort = nullptr;
+    io.print("GPS log off\r\n");
+    return true;
+  }
+  return false;
+}
+
+// Called for every byte from the GPS while the log is on.
+void gpsLogByte(char c)
+{
+  if(c == '$') gpsLineLen = 0;
+  if(gpsLineLen < (int)sizeof(gpsLine) - 1) gpsLine[gpsLineLen++] = c;
+  if(c == '\n')
+  {
+    gpsLine[gpsLineLen] = 0;
+    // GGA carries the altitude ($GPGGA, $GNGGA, ...).
+    if(gpsLineLen > 6 && strncmp(gpsLine + 3, "GGA", 3) == 0)
+      gpsLogPort->print(gpsLine);
+    gpsLineLen = 0;
+  }
+}
+
+void gpsLogSummary()
+{
+  if(!gpsLogPort || millis() - gpsLogMs < 1000) return;
+  gpsLogMs = millis();
+  gpsLogPort->printf("[gps] alt %.1f m = %.0f ft (shown %d), valid %d, age %lu ms, sats %lu, hdop %.1f\r\n",
+    gps.altitude.meters(), gps.altitude.feet(), localData.currentAltitude,
+    gps.altitude.isValid(), gps.altitude.age(), gps.satellites.value(), gps.hdop.hdop());
+  gpsLogPort->printf("[gps] chars %lu, good %lu, bad checksum %lu, rx peak %d bytes\r\n",
+    gps.charsProcessed(), gps.passedChecksum(), gps.failedChecksum(), gpsRxPeak);
+  gpsRxPeak = 0;
+}
+
+const Gs232bRotator gsRotator = {gsAzimuth, gsElevation, gsTurnCw, gsTurnCcw, gsStop, gsGoto, gsExtra};
 Gs232bPort gsBtPort(serialBt, gsRotator);
 #if GS232_ON_USB
 Gs232bPort gsUsbPort(Serial, gsRotator);
@@ -242,6 +308,7 @@ void serviceGs232()
   {
     btClient = client;
     gsBtPort.reset();
+    if(gpsLogPort == &serialBt) gpsLogPort = nullptr;
     // The Bluetooth client went away: do not leave the rotator turning on a
     // command nobody can cancel any more.
     if(!client) gsStop();
@@ -298,6 +365,10 @@ void setup()
   esp_now_register_recv_cb(OnDataRecv);
 
   // GPS is receive-only. GPIO14 is the WT32-SC01's TFT SPI clock, so no TX pin.
+  // The GPS sends about 450 bytes a second and nothing is read while the
+  // screen is pushed (~90 ms+), which nearly fills the default 256-byte buffer
+  // and drops sentences. 1 KB covers a whole second.
+  Serial2.setRxBufferSize(1024);
   Serial2.begin(115200, SERIAL_8N1, 33, -1);
 
   display.init();
@@ -351,11 +422,16 @@ void loop()
     }
   }
 
+  int waiting = Serial2.available();
+  if(waiting > gpsRxPeak) gpsRxPeak = waiting;
   while(Serial2.available() > 0)
   {
-    if(gps.encode(Serial2.read()))
+    char c = Serial2.read();
+    if(gpsLogPort) gpsLogByte(c);
+    if(gps.encode(c))
       checkGPSInfo();
   }
+  gpsLogSummary();
 
   takeRxPacket();
   blnConnected = (millis() - rxTimeoutStart < rxTimeoutInterval);

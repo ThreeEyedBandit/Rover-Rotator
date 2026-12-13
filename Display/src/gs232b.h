@@ -27,6 +27,7 @@
 //   P36 P45  360 or 450 degree mode
 //   O F O2 F2 Z  calibration and display options: accepted, no effect
 //   H H2 H3  help text
+//   GPSLOG / GPSLOG0  (not GS-232B) GPS diagnostic log on / off, see main.cpp
 // Angles are 3 digits. 0 is north and the counterclockwise end of travel.
 
 #include <Arduino.h>
@@ -40,6 +41,9 @@ struct Gs232bRotator
   void (*turnCcw)();
   void (*stopAz)();
   void (*gotoAz)(int azimuth);  // 0..359
+  // Optional: commands outside GS-232B (diagnostics). Return true if the
+  // command was handled; otherwise it gets the usual "?>".
+  bool (*extra)(const char *cmd, Stream &io);   // may be nullptr
 };
 
 // One serial link (Bluetooth SPP, USB serial, ...). Each link keeps its own

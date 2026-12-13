@@ -177,5 +177,7 @@ void Gs232bPort::handle(const char *raw)
     return;
   }
 
+  if(_rot.extra && _rot.extra(cmd, _io)) return;
+
   replyError();
 }
