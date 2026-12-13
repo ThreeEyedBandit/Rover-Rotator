@@ -7,9 +7,10 @@
 #include "peers.h"
 
 #define txPacketInterval 100
-// The Display sends every 10 ms, so 100 ms is ten missed packets in a row.
-// The motor stops this long after the link drops.
-#define rxTimeoutInterval 100
+// The Display sends every 10 ms, but nothing goes out while it pushes a full
+// screen (about 90 ms), so normal gaps approach 100 ms. The motor stops this
+// long after the link drops.
+#define rxTimeoutInterval 300
 // Outputs stay off this long before the motor may run the other way.
 #define reverseDwellMs 300
 

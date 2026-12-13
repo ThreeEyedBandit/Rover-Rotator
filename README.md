@@ -52,7 +52,8 @@ has no COM port. Before uploading:
 - Each board accepts only full-size packets from the other board's MAC.
   Another ESP-NOW device nearby will otherwise show up as false link and turn
   state.
-- BaseDriver stops the motor 100 ms after the last packet from the Display.
+- BaseDriver stops the motor 300 ms after the last packet from the Display
+  (the Display sends nothing during each ~90 ms screen refresh).
 - After the motor stops, it waits 300 ms before it may run the other way.
 
 ## GS-232B control (Bluetooth and USB)
