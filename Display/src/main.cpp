@@ -309,8 +309,10 @@ void setup()
   bool spriteOk = ensureSprite();
   updateDisplay();
 
-  bool controllerOk = startBtClassicOnly();
+  // setPin() must come before the radio starts: once the controller is up it
+  // assumes begin() has run and waits on an event group that is not made yet.
   serialBt.setPin(GS232_BT_PIN);
+  bool controllerOk = startBtClassicOnly();
   bool btOk = controllerOk && serialBt.begin(GS232_BT_NAME);
 
 #if GS232_ON_USB
