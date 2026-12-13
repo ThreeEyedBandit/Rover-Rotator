@@ -55,6 +55,67 @@ has no COM port. Before uploading:
 - BaseDriver stops the motor 300 ms after the last packet from the Display
   (the Display sends nothing during each ~90 ms screen refresh).
 - After the motor stops, it waits 300 ms before it may run the other way.
+- The motor is driven by PWM on the H-bridge input for its direction (the
+  other input low) and ramps: it starts at `MIN_DUTY`, reaches full speed over
+  `ACCEL_MS` (1 s), and on stop or reversal slows over `DECEL_MS` (0.5 s)
+  before cutting off. If the link drops it cuts off at once. The Display's
+  direction arrow brightens with the speed. Settings are at the top of
+  `BaseDriver/src/main.cpp`, including `PWM_FREQ_HZ` (20 kHz).
+
+## GS-232B control (Bluetooth, BLE and USB)
+
+The Display answers **Yaesu GS-232B** commands, so rotator software and
+devices can drive it as if it were a Yaesu controller.
+
+- **Bluetooth Classic (SPP):** pair with **Rover-Rotator**. Newer devices pair
+  without a code; older ones that ask for a PIN use `1234`. On a PC, pairing
+  creates a COM port: point the rotator software at it, as a "Yaesu GS-232B"
+  rotator. The rover radio head's ESP32 module connects the same way.
+- **Bluetooth Low Energy:** the same commands over a Nordic UART Service
+  serial port named **Rover-Rotator**, for phone apps such as Serial Bluetooth
+  Terminal, nRF Connect or Bluefruit Connect. No pairing needed: connect from
+  the app. Set `GS232_ON_BLE` to 0 in `Display/src/main.cpp` to turn it off.
+- **USB serial:** the same commands on the Display's USB port at 9600 baud.
+  Turn off DTR and RTS in the software, or opening the port resets the board.
+- A blue dot at the top of the screen shows a connected Bluetooth client.
+  While a go-to is running, the target heading is shown mid-screen.
+
+| Command | Does | Reply |
+|---|---|---|
+| `C` | read azimuth | `AZ=aaa` |
+| `C2` | read azimuth and elevation | `AZ=aaa  EL=eee` |
+| `B` | read elevation | `EL=eee` |
+| `R` / `L` | turn clockwise / counterclockwise until stopped | |
+| `A` / `S` | stop azimuth / stop all | |
+| `Maaa` | turn to azimuth `aaa` | |
+| `Waaa eee` | turn to azimuth (elevation is not driven) | |
+| `P36` / `P45` | 360 / 450 degree mode | |
+| `U` `D` `E` `X1`–`X4` `O` `F` `O2` `F2` `Z` | accepted, no effect on this rotator | |
+| `H` | help text | several lines |
+
+Commands end with CR (LF also works, for terminals). Data replies end with
+CR LF; other commands get a CR; unknown commands get `?>`.
+
+Diagnostics (not part of GS-232B, so rotator software never sends them):
+
+| Send | Does |
+|---|---|
+| `GPSLOG` | Sends this port every GGA sentence from the GPS, plus once a second the altitude, satellites, HDOP and parser error counts |
+| `GPSLOG0` | Stops the GPS log |
+| `BTOFF` | USB only: turns Bluetooth (Classic and BLE) off until the next reset, to test radio noise |
+
+The display also prints a memory report on USB at boot.
+
+Behaviour to know:
+- **Touch always wins.** Touching the screen cancels any GS-232B motion.
+- **Stops on its own** when the Bluetooth client disconnects, when the link to
+  BaseDriver drops, or when a go-to makes no progress for 8 seconds.
+- **Go-to takes the shorter way round** (350 → 10 turns 20° clockwise). The
+  heading is magnetic on a moving vehicle, so north is not where the end stops
+  are; the rotator's limit switches protect it, and a go-to that runs into one
+  stops after 8 seconds without progress. Set `GOTO_SHORTEST_PATH` to 0 in
+  `Display/src/main.cpp` to never turn through north instead.
+- A go-to stops within 2° of the target (`GOTO_TOLERANCE_DEG`).
 
 ## Replacing a board
 

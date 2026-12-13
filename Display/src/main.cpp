@@ -7,14 +7,53 @@
 #include "esp_arduino_version.h"
 #include "FT6336U.h"
 #include "Free_Fonts.h"
+#include <BluetoothSerial.h>
+#include <esp_bt.h>
 #include "data_package.h"
 #include "peers.h"
+#include "gs232b.h"
+#include "ble_uart.h"
 
 #define txPacketInterval 10
 #define rxTimeoutInterval 200
 #define displayUpdateInterval 50
 #define buttonPressInterval 20
 #define touchReleaseHoldMs 80
+
+// --- GS-232B control -------------------------------------------------------
+// Bluetooth Classic SPP device name. Pair with it from a PC (it becomes a COM
+// port for rotator software) or from the rover radio head's ESP32 module.
+#define GS232_BT_NAME "Rover-Rotator"
+// PIN for devices that use legacy PIN pairing (HC-05 style). Newer devices
+// pair without one.
+#define GS232_BT_PIN "1234"
+// GS-232B is also answered on the USB serial port at the controller's
+// default 9600 baud. Opening the port with DTR/RTS raised resets the board
+// (its auto-program circuit), so turn those off in the rotator software.
+#define GS232_ON_USB 1
+#define GS232_USB_BAUD 9600
+// GS-232B is also answered over Bluetooth Low Energy, as a Nordic UART
+// Service serial port (same name), for phone terminal apps. See ble_uart.h.
+#define GS232_ON_BLE 1
+// Without BLE, start the radio Classic-only and hand the RAM reserved for
+// BLE back to the heap. BLE needs that RAM, so this is off when BLE is on.
+#define GS232_BT_RELEASE_BLE (!GS232_ON_BLE)
+
+// Go-to-heading (M / W commands).
+// Stop when within this many degrees of the target. The motor coasts a
+// little after the outputs switch off.
+#define GOTO_TOLERANCE_DEG 2
+// Give up if the heading has not moved toward the target for this long
+// (motor stalled, at a stop, or the sensor is not updating).
+#define GOTO_STALL_MS 8000
+// Which way a go-to turns. GS-232B leaves this to the controller.
+// 1: the shorter way round (350 -> 10 turns 20 degrees clockwise). The heading
+//    is magnetic and the vehicle moves, so north says nothing about where the
+//    rotator's end stops are; its limit switches protect the cable, and a go-to
+//    that runs into one stops on the stall timeout above.
+// 0: never turn through north (0/359), like a Yaesu rotator with its stop at
+//    north: 350 -> 10 goes the long way, counterclockwise.
+#define GOTO_SHORTEST_PATH 1
 
 // WT32-SC01 touch controller. It is read over I2C only; its reset and
 // interrupt lines are not used, so no GPIO is given for them (255 = none).
@@ -28,6 +67,7 @@
 #define COL_GREEN 2
 #define COL_RED   3
 #define COL_SPEED 4
+#define COL_BLUE  5
 
 TFT_eSPI display = TFT_eSPI();
 TFT_eSprite tempSprite = TFT_eSprite(&display);
@@ -56,6 +96,106 @@ unsigned long displayUpdateStart = 0;
 unsigned long touchReleaseStart = 0;
 
 String currentGrid = "******";
+
+// Touch: which half of the screen is held (after the release debounce).
+bool touchLeft = false;
+bool touchRight = false;
+
+// GS-232B motion requests. Touch always wins and cancels them.
+int8_t gsManualDir = 0;          // -1 CCW (L), +1 CW (R), 0 none
+bool gotoActive = false;
+int gotoTarget = 0;
+int8_t gotoDir = 0;
+int gotoLastRemaining = 0;
+unsigned long gotoProgressMs = 0;
+
+BluetoothSerial serialBt;
+bool btClient = false;
+#if GS232_ON_BLE
+BleUartStream bleUart;
+bool bleClient = false;
+#endif
+
+int gsAzimuth() { return remoteData.currentAz; }
+int gsElevation() { return remoteData.currentEl; }
+void gsStop() { gsManualDir = 0; gotoActive = false; }
+void gsTurnCw() { gotoActive = false; gsManualDir = 1; }
+void gsTurnCcw() { gotoActive = false; gsManualDir = -1; }
+void gsGoto(int azimuth);
+
+// GPS diagnostic log. "GPSLOG" on a serial link sends that link each GGA
+// sentence as received plus, once a second, what TinyGPS made of it and the
+// parser's error counts. "GPSLOG0" (or the link closing) turns it off.
+Stream *gpsLogPort = nullptr;
+char gpsLine[100];
+int gpsLineLen = 0;
+unsigned long gpsLogMs = 0;
+int gpsRxPeak = 0;
+
+bool gsExtra(const char *cmd, Stream &io)
+{
+  if(strcmp(cmd, "GPSLOG") == 0)
+  {
+    gpsLogPort = &io;
+    gpsRxPeak = 0;
+    io.print("GPS log on\r\n");
+    return true;
+  }
+  // Diagnostic: turn Bluetooth off until the next reset, to see whether its
+  // radio noise costs the GPS satellites.
+  if(strcmp(cmd, "BTOFF") == 0)
+  {
+    // Only from USB: it would cut off the Bluetooth link the command came in on.
+    if(&io != &Serial) return false;
+    io.print("Bluetooth (Classic and BLE) off until reset\r\n");
+    serialBt.end();
+    btClient = false;
+    return true;
+  }
+  if(strcmp(cmd, "GPSLOG0") == 0)
+  {
+    gpsLogPort = nullptr;
+    io.print("GPS log off\r\n");
+    return true;
+  }
+  return false;
+}
+
+// Called for every byte from the GPS while the log is on.
+void gpsLogByte(char c)
+{
+  if(c == '$') gpsLineLen = 0;
+  if(gpsLineLen < (int)sizeof(gpsLine) - 1) gpsLine[gpsLineLen++] = c;
+  if(c == '\n')
+  {
+    gpsLine[gpsLineLen] = 0;
+    // GGA carries the altitude ($GPGGA, $GNGGA, ...).
+    if(gpsLineLen > 6 && strncmp(gpsLine + 3, "GGA", 3) == 0)
+      gpsLogPort->print(gpsLine);
+    gpsLineLen = 0;
+  }
+}
+
+void gpsLogSummary()
+{
+  if(!gpsLogPort || millis() - gpsLogMs < 1000) return;
+  gpsLogMs = millis();
+  gpsLogPort->printf("[gps] alt %.1f m = %.0f ft (shown %d), valid %d, age %lu ms, sats %lu, hdop %.1f\r\n",
+    gps.altitude.meters(), gps.altitude.feet(), localData.currentAltitude,
+    gps.altitude.isValid(), gps.altitude.age(), gps.satellites.value(), gps.hdop.hdop());
+  gpsLogPort->printf("[gps] chars %lu, good %lu, bad checksum %lu, rx peak %d bytes\r\n",
+    gps.charsProcessed(), gps.passedChecksum(), gps.failedChecksum(), gpsRxPeak);
+  gpsRxPeak = 0;
+}
+
+const Gs232bRotator gsRotator = {gsAzimuth, gsElevation, gsTurnCw, gsTurnCcw, gsStop, gsGoto, gsExtra};
+Gs232bPort gsBtPort(serialBt, gsRotator);
+#if GS232_ON_BLE
+Gs232bPort gsBlePort(bleUart, gsRotator);
+#endif
+#if GS232_ON_USB
+Gs232bPort gsUsbPort(Serial, gsRotator);
+#endif
 
 void updateDisplay();
 void checkGPSInfo();
@@ -110,15 +250,141 @@ bool ensureSprite()
 {
   if(tempSprite.created()) return true;
 
-  uint16_t cmap[16] = {TFT_BLACK, TFT_WHITE, TFT_GREEN, TFT_RED, TFT_BLACK};
+  uint16_t cmap[16] = {TFT_BLACK, TFT_WHITE, TFT_GREEN, TFT_RED, TFT_BLACK, TFT_BLUE};
   tempSprite.setColorDepth(4);
   if(!tempSprite.createSprite(320, 480)) return false;
   tempSprite.createPalette(cmap);
   return true;
 }
 
+// Degrees still to travel toward the target in direction dir (0..359).
+int gotoRemaining(int current, int target, int8_t dir)
+{
+  int r = (dir > 0) ? (target - current) : (current - target);
+  r %= 360;
+  if(r < 0) r += 360;
+  return r;
+}
+
+void gsGoto(int azimuth)
+{
+  gsManualDir = 0;
+  gotoTarget = azimuth;
+
+  int current = remoteData.currentAz;
+#if GOTO_SHORTEST_PATH
+  int diff = gotoTarget - current;
+  while(diff > 180) diff -= 360;
+  while(diff < -180) diff += 360;
+  gotoDir = (diff >= 0) ? 1 : -1;
+#else
+  // Never through north: a higher heading is clockwise, a lower one is
+  // counterclockwise.
+  gotoDir = (gotoTarget >= current) ? 1 : -1;
+#endif
+
+  gotoLastRemaining = gotoRemaining(current, gotoTarget, gotoDir);
+  gotoProgressMs = millis();
+  gotoActive = (gotoLastRemaining > GOTO_TOLERANCE_DEG);
+}
+
+// Called every loop while a go-to is running. Decides when to stop.
+void serviceGoto()
+{
+  if(!gotoActive) return;
+
+  int remaining = gotoRemaining(remoteData.currentAz, gotoTarget, gotoDir);
+
+  // Close enough, or we went past it (remaining jumps up by most of a turn).
+  if(remaining <= GOTO_TOLERANCE_DEG || remaining > gotoLastRemaining + 180)
+  {
+    gotoActive = false;
+    return;
+  }
+
+  if(remaining < gotoLastRemaining)
+  {
+    gotoLastRemaining = remaining;
+    gotoProgressMs = millis();
+  }
+  else if(millis() - gotoProgressMs >= GOTO_STALL_MS)
+  {
+    gotoActive = false;
+  }
+}
+
+// Read and answer GS-232B commands on each link.
+void serviceGs232()
+{
+  bool client = serialBt.hasClient();
+  if(client != btClient)
+  {
+    btClient = client;
+    gsBtPort.reset();
+    if(gpsLogPort == &serialBt) gpsLogPort = nullptr;
+    // The Bluetooth client went away: do not leave the rotator turning on a
+    // command nobody can cancel any more.
+    if(!client) gsStop();
+  }
+  gsBtPort.poll();
+
+#if GS232_ON_BLE
+  client = bleUart.connected();
+  if(client != bleClient)
+  {
+    bleClient = client;
+    gsBlePort.reset();
+    if(gpsLogPort == &bleUart) gpsLogPort = nullptr;
+    if(!client) gsStop();
+  }
+  gsBlePort.poll();
+#endif
+
+#if GS232_ON_USB
+  gsUsbPort.poll();
+#endif
+}
+
+// Start the Bluetooth controller for Classic (SPP) only and give the BLE
+// memory back first. BluetoothSerial::begin() sees the controller already
+// running and skips starting it in dual mode.
+bool startBtClassicOnly()
+{
+#if GS232_BT_RELEASE_BLE
+  if(esp_bt_controller_get_status() != ESP_BT_CONTROLLER_STATUS_IDLE) return true;
+
+  esp_bt_controller_mem_release(ESP_BT_MODE_BLE);
+
+  esp_bt_controller_config_t cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
+  cfg.mode = ESP_BT_MODE_CLASSIC_BT;
+  if(esp_bt_controller_init(&cfg) != ESP_OK) return false;
+  if(esp_bt_controller_enable(ESP_BT_MODE_CLASSIC_BT) != ESP_OK) return false;
+#endif
+  return true;
+}
+
+// One-time memory report on the USB port at boot, so we can see how much
+// room is left with Bluetooth running. Rotator software discards input it
+// did not ask for, so these lines do not upset it.
+void reportMemory(bool spriteOk, bool btOk, bool bleOk)
+{
+  Serial.printf("\r\n[mem] PSRAM: %u bytes (%u free)\r\n",
+                ESP.getPsramSize(), ESP.getFreePsram());
+  Serial.printf("[mem] screen buffer: %s\r\n", spriteOk ? "ok" : "FAILED");
+  Serial.printf("[mem] Bluetooth: %s%s\r\n", btOk ? "ok" : "FAILED",
+                GS232_BT_RELEASE_BLE ? " (Classic only, BLE memory released)" : "");
+#if GS232_ON_BLE
+  Serial.printf("[mem] BLE serial: %s\r\n", bleOk ? "ok" : "FAILED");
+#endif
+  Serial.printf("[mem] heap free %u, largest block %u, lowest %u\r\n",
+                ESP.getFreeHeap(), ESP.getMaxAllocHeap(), ESP.getMinFreeHeap());
+}
+
 void setup()
 {
+#if GS232_ON_USB
+  Serial.begin(GS232_USB_BAUD);
+#endif
   WiFi.mode(WIFI_MODE_STA);
   esp_now_init();
   memcpy(peerInfo.peer_addr, BASEDRIVER_MAC, 6);
@@ -128,14 +394,34 @@ void setup()
   esp_now_register_recv_cb(OnDataRecv);
 
   // GPS is receive-only. GPIO14 is the WT32-SC01's TFT SPI clock, so no TX pin.
+  // The GPS sends about 450 bytes a second and nothing is read while the
+  // screen is pushed (~90 ms+), which nearly fills the default 256-byte buffer
+  // and drops sentences. 1 KB covers a whole second.
+  Serial2.setRxBufferSize(1024);
   Serial2.begin(115200, SERIAL_8N1, 33, -1);
 
   display.init();
   display.setRotation(0);
   display.fillScreen(TFT_BLACK);
   ft6336u.begin();
-  ensureSprite();
+  // Take the 77 KB screen buffer before Bluetooth starts and fragments the
+  // heap. (With PSRAM the buffer goes there instead.)
+  bool spriteOk = ensureSprite();
   updateDisplay();
+
+  // setPin() must come before the radio starts: once the controller is up it
+  // assumes begin() has run and waits on an event group that is not made yet.
+  serialBt.setPin(GS232_BT_PIN);
+  bool controllerOk = startBtClassicOnly();
+  bool btOk = controllerOk && serialBt.begin(GS232_BT_NAME);
+  bool bleOk = false;
+#if GS232_ON_BLE
+  if(btOk) bleOk = bleUart.begin(GS232_BT_NAME);
+#endif
+
+#if GS232_ON_USB
+  reportMemory(spriteOk, btOk, bleOk);
+#endif
 }
 
 void loop()
@@ -147,8 +433,8 @@ void loop()
     if(ft6336u.read_touch1_event() == 0x02)
     {
       uint16_t touchX = ft6336u.read_touch1_x();
-      localData.left = (touchX < 160);
-      localData.right = (touchX > 160);
+      touchLeft = (touchX < 160);
+      touchRight = (touchX > 160);
       blnTouched = true;
       blnTouchReleasing = false;
     }
@@ -163,20 +449,43 @@ void loop()
       {
         blnTouched = false;
         blnTouchReleasing = false;
-        localData.left = false;
-        localData.right = false;
+        touchLeft = false;
+        touchRight = false;
       }
     }
   }
 
+  int waiting = Serial2.available();
+  if(waiting > gpsRxPeak) gpsRxPeak = waiting;
   while(Serial2.available() > 0)
   {
-    if(gps.encode(Serial2.read()))
+    char c = Serial2.read();
+    if(gpsLogPort) gpsLogByte(c);
+    if(gps.encode(c))
       checkGPSInfo();
   }
+  gpsLogSummary();
 
   takeRxPacket();
   blnConnected = (millis() - rxTimeoutStart < rxTimeoutInterval);
+
+  serviceGs232();
+
+  // Who turns the rotator: touch first, then GS-232B R/L, then a go-to.
+  // Touching the screen cancels any GS-232B motion. Losing the BaseDriver
+  // link cancels it too: the heading is no longer known.
+  if(blnTouched || !blnConnected) gsStop();
+  serviceGoto();
+
+  int8_t dir = 0;
+  if(blnTouched)
+    dir = touchLeft ? -1 : (touchRight ? 1 : 0);
+  else if(gsManualDir != 0)
+    dir = gsManualDir;
+  else if(gotoActive)
+    dir = gotoDir;
+  localData.left = (dir < 0);
+  localData.right = (dir > 0);
 
   if(millis() - txPacketStart >= txPacketInterval)
   {
@@ -244,6 +553,20 @@ void updateDisplay()
 
   tempSprite.setTextDatum(BR_DATUM);
   tempSprite.drawFloat(localData.longitude, 4, 320, 484, GFXFF);
+
+  // Heading a GS-232B go-to is turning toward.
+  if(gotoActive)
+  {
+    tempSprite.setTextDatum(MC_DATUM);
+    tempSprite.drawString(String("to ") + String(gotoTarget), 160, 300, GFXFF);
+  }
+
+  // Bluetooth: blue dot at the top centre while a GS-232B client is connected.
+#if GS232_ON_BLE
+  if(btClient || bleClient) tempSprite.fillCircle(160, 14, 8, COL_BLUE);
+#else
+  if(btClient) tempSprite.fillCircle(160, 14, 8, COL_BLUE);
+#endif
 
   tempSprite.fillCircle(156, 466, 12, blnConnected ? COL_GREEN : COL_RED);
   tempSprite.fillTriangle(0, 89, 45, 110, 45, 68,
