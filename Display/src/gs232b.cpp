@@ -33,7 +33,9 @@ void Gs232bPort::poll()
     int c = _io.read();
     if(c < 0) break;
 
-    if(c == '\r')
+    // CR ends a command. LF does too, for terminals that send only LF; after
+    // a CR the LF of a CR LF pair finds the buffer empty and does nothing.
+    if(c == '\r' || c == '\n')
     {
       if(!_overflow && _len > 0)
       {
@@ -48,7 +50,6 @@ void Gs232bPort::poll()
       continue;
     }
 
-    if(c == '\n' || c == 0) continue;
     if(c < 32 || c > 126) continue;      // ignore other control bytes
 
     if(_len >= (int)sizeof(_buf) - 1)
