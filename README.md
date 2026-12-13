@@ -56,7 +56,7 @@ has no COM port. Before uploading:
   (the Display sends nothing during each ~90 ms screen refresh).
 - After the motor stops, it waits 300 ms before it may run the other way.
 
-## GS-232B control (Bluetooth and USB)
+## GS-232B control (Bluetooth, BLE and USB)
 
 The Display answers **Yaesu GS-232B** commands, so rotator software and
 devices can drive it as if it were a Yaesu controller.
@@ -65,6 +65,10 @@ devices can drive it as if it were a Yaesu controller.
   without a code; older ones that ask for a PIN use `1234`. On a PC, pairing
   creates a COM port: point the rotator software at it, as a "Yaesu GS-232B"
   rotator. The rover radio head's ESP32 module connects the same way.
+- **Bluetooth Low Energy:** the same commands over a Nordic UART Service
+  serial port named **Rover-Rotator**, for phone apps such as Serial Bluetooth
+  Terminal, nRF Connect or Bluefruit Connect. No pairing needed: connect from
+  the app. Set `GS232_ON_BLE` to 0 in `Display/src/main.cpp` to turn it off.
 - **USB serial:** the same commands on the Display's USB port at 9600 baud.
   Turn off DTR and RTS in the software, or opening the port resets the board.
 - A blue dot at the top of the screen shows a connected Bluetooth client.
@@ -92,7 +96,7 @@ Diagnostics (not part of GS-232B, so rotator software never sends them):
 |---|---|
 | `GPSLOG` | Sends this port every GGA sentence from the GPS, plus once a second the altitude, satellites, HDOP and parser error counts |
 | `GPSLOG0` | Stops the GPS log |
-| `BTOFF` | Turns Bluetooth off until the next reset (to test radio noise on the GPS) |
+| `BTOFF` | USB only: turns Bluetooth (Classic and BLE) off until the next reset, to test radio noise |
 
 The display also prints a memory report on USB at boot.
 

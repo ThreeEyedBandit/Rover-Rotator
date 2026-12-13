@@ -12,6 +12,7 @@
 #include "data_package.h"
 #include "peers.h"
 #include "gs232b.h"
+#include "ble_uart.h"
 
 #define txPacketInterval 10
 #define rxTimeoutInterval 200
@@ -31,10 +32,12 @@
 // (its auto-program circuit), so turn those off in the rotator software.
 #define GS232_ON_USB 1
 #define GS232_USB_BAUD 9600
-// Start the Bluetooth radio in Classic-only mode and hand the RAM reserved
-// for Bluetooth Low Energy (unused here) back to the heap. Set to 0 to let
-// BluetoothSerial start the radio in its default dual mode instead.
-#define GS232_BT_RELEASE_BLE 1
+// GS-232B is also answered over Bluetooth Low Energy, as a Nordic UART
+// Service serial port (same name), for phone terminal apps. See ble_uart.h.
+#define GS232_ON_BLE 1
+// Without BLE, start the radio Classic-only and hand the RAM reserved for
+// BLE back to the heap. BLE needs that RAM, so this is off when BLE is on.
+#define GS232_BT_RELEASE_BLE (!GS232_ON_BLE)
 
 // Go-to-heading (M / W commands).
 // Stop when within this many degrees of the target. The motor coasts a
@@ -104,6 +107,10 @@ unsigned long gotoProgressMs = 0;
 
 BluetoothSerial serialBt;
 bool btClient = false;
+#if GS232_ON_BLE
+BleUartStream bleUart;
+bool bleClient = false;
+#endif
 
 int gsAzimuth() { return remoteData.currentAz; }
 int gsElevation() { return remoteData.currentEl; }
@@ -134,12 +141,11 @@ bool gsExtra(const char *cmd, Stream &io)
   // radio noise costs the GPS satellites.
   if(strcmp(cmd, "BTOFF") == 0)
   {
-    io.print("Bluetooth off until reset\r\n");
-    if(&io != &serialBt)
-    {
-      serialBt.end();
-      btClient = false;
-    }
+    // Only from USB: it would cut off the Bluetooth link the command came in on.
+    if(&io != &Serial) return false;
+    io.print("Bluetooth (Classic and BLE) off until reset\r\n");
+    serialBt.end();
+    btClient = false;
     return true;
   }
   if(strcmp(cmd, "GPSLOG0") == 0)
@@ -180,6 +186,9 @@ void gpsLogSummary()
 
 const Gs232bRotator gsRotator = {gsAzimuth, gsElevation, gsTurnCw, gsTurnCcw, gsStop, gsGoto, gsExtra};
 Gs232bPort gsBtPort(serialBt, gsRotator);
+#if GS232_ON_BLE
+Gs232bPort gsBlePort(bleUart, gsRotator);
+#endif
 #if GS232_ON_USB
 Gs232bPort gsUsbPort(Serial, gsRotator);
 #endif
@@ -314,6 +323,19 @@ void serviceGs232()
     if(!client) gsStop();
   }
   gsBtPort.poll();
+
+#if GS232_ON_BLE
+  client = bleUart.connected();
+  if(client != bleClient)
+  {
+    bleClient = client;
+    gsBlePort.reset();
+    if(gpsLogPort == &bleUart) gpsLogPort = nullptr;
+    if(!client) gsStop();
+  }
+  gsBlePort.poll();
+#endif
+
 #if GS232_ON_USB
   gsUsbPort.poll();
 #endif
@@ -340,13 +362,16 @@ bool startBtClassicOnly()
 // One-time memory report on the USB port at boot, so we can see how much
 // room is left with Bluetooth running. Rotator software discards input it
 // did not ask for, so these lines do not upset it.
-void reportMemory(bool spriteOk, bool btOk)
+void reportMemory(bool spriteOk, bool btOk, bool bleOk)
 {
   Serial.printf("\r\n[mem] PSRAM: %u bytes (%u free)\r\n",
                 ESP.getPsramSize(), ESP.getFreePsram());
   Serial.printf("[mem] screen buffer: %s\r\n", spriteOk ? "ok" : "FAILED");
   Serial.printf("[mem] Bluetooth: %s%s\r\n", btOk ? "ok" : "FAILED",
                 GS232_BT_RELEASE_BLE ? " (Classic only, BLE memory released)" : "");
+#if GS232_ON_BLE
+  Serial.printf("[mem] BLE serial: %s\r\n", bleOk ? "ok" : "FAILED");
+#endif
   Serial.printf("[mem] heap free %u, largest block %u, lowest %u\r\n",
                 ESP.getFreeHeap(), ESP.getMaxAllocHeap(), ESP.getMinFreeHeap());
 }
@@ -385,9 +410,13 @@ void setup()
   serialBt.setPin(GS232_BT_PIN);
   bool controllerOk = startBtClassicOnly();
   bool btOk = controllerOk && serialBt.begin(GS232_BT_NAME);
+  bool bleOk = false;
+#if GS232_ON_BLE
+  if(btOk) bleOk = bleUart.begin(GS232_BT_NAME);
+#endif
 
 #if GS232_ON_USB
-  reportMemory(spriteOk, btOk);
+  reportMemory(spriteOk, btOk, bleOk);
 #endif
 }
 
@@ -529,7 +558,11 @@ void updateDisplay()
   }
 
   // Bluetooth: blue dot at the top centre while a GS-232B client is connected.
+#if GS232_ON_BLE
+  if(btClient || bleClient) tempSprite.fillCircle(160, 14, 8, COL_BLUE);
+#else
   if(btClient) tempSprite.fillCircle(160, 14, 8, COL_BLUE);
+#endif
 
   tempSprite.fillCircle(156, 466, 12, blnConnected ? COL_GREEN : COL_RED);
   tempSprite.fillTriangle(0, 89, 45, 110, 45, 68,
