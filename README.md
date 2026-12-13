@@ -119,7 +119,8 @@ Behaviour to know:
   that stop, and a go-to takes the shorter way that stays inside the 450°
   travel (`AZ_TRAVEL_DEG`): where a bearing exists twice (the 90° overlap) it
   goes to the nearer one, otherwise it goes the long way round rather than
-  through a stop. The screen shows `rot nnn`, degrees from the CCW stop.
+  through a stop. The screen and `C`/`C2` always show the magnetic heading;
+  the position in the travel is only kept internally.
 - Until `O` or `F` is sent, a go-to takes the shorter way round. The stop
   position is not kept across a restart or a move of the vehicle: send `O`
   again after either. A go-to that runs into a limit switch stops after
@@ -130,13 +131,15 @@ Behaviour to know:
 In a terminal on the Bluetooth or USB port:
 
 1. Send `L` and let the rotator run to the CCW limit switch, then `S`.
-2. Send `O`. The screen shows `rot 0`.
+2. Send `O` (the reply is a bare CR; nothing on the screen changes).
 3. Send `M` with a bearing about 10° counterclockwise of where it points now.
-   It should turn almost a full turn clockwise and stop near `rot 350`, not
-   run 10° into the stop.
+   It should turn almost a full turn clockwise (about 350°), not run 10° into
+   the stop.
 4. Send `M` with a bearing in the overlap (within 90° clockwise of the home
    bearing) from both ends of the travel; it should go to the nearer copy.
-5. Send `R` to the CW limit, `S`, then `F`: `rot` should read 450.
+5. Send `R` to the CW limit, `S`, then `F`. Then send `M` with a bearing
+   about 10° clockwise of where it points: it should turn about 350°
+   counterclockwise, not into the CW stop.
 - A go-to stops within 2° of the target (`GOTO_TOLERANCE_DEG`).
 
 ## Replacing a board

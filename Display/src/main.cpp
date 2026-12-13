@@ -618,14 +618,6 @@ void updateDisplay()
     tempSprite.drawString(String("to ") + String(gotoTarget), 160, 300, GFXFF);
   }
 
-  // Once the stops are known: how far the rotator is from its CCW stop
-  // (0..450). Lets you see where in the travel it is.
-  if(homeKnown)
-  {
-    tempSprite.setTextDatum(MC_DATUM);
-    tempSprite.drawString(String("rot ") + String(azTurned - homePos), 160, 345, GFXFF);
-  }
-
   // Bluetooth: blue dot at the top centre while a GS-232B client is connected.
 #if GS232_ON_BLE
   if(btClient || bleClient) tempSprite.fillCircle(160, 14, 8, COL_BLUE);
